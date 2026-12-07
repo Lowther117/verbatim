@@ -1,6 +1,6 @@
 """readaloud - the shared read-aloud / word-highlight / RSVP module.
 
-Identical in every one of my reading apps (Hayloft, Lectern). One text in,
+Identical in every one of my apps that read aloud. One text in,
 one word stream out: the same stream drives the spoken audio, the highlight
 on the page and the RSVP flash, so they can never drift apart.
 

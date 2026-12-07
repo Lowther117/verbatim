@@ -5,8 +5,8 @@ lights up as it is said, and the RSVP panel can flash the words one at a time in
 step with it. Untick Audio and the same panel speed-reads the transcript on a
 words-per-minute clock instead.
 
-The playback, highlight and RSVP machinery is readaloud.py, the module Hayloft
-and Lectern read stories aloud with (keep all three copies byte-identical). This
+The playback, highlight and RSVP machinery is readaloud.py, the module my
+reading apps read aloud with (keep every copy byte-identical). This
 file adds the one thing those apps do not have: an "engine" that, instead of
 synthesising a sentence, cuts that sentence out of the recording.
 

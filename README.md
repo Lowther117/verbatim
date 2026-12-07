@@ -141,7 +141,7 @@ Each file is transcribed in a separate engine process, so Stop is instant, the w
 | `verbatimlib/export.py` | The seven output formats |
 | `verbatimlib/ui.py` | The window |
 | `verbatimlib/readalong.py` | Read along: plays the recording a sentence at a time with each word's time |
-| `verbatimlib/readaloud.py` | Playback, highlight and RSVP (same file as Hayloft and Lectern) |
+| `verbatimlib/readaloud.py` | Playback, highlight and RSVP (same file as Lectern) |
 | `verbatimlib/cli.py` | Command line |
 | `verbatimlib/proc.py` | Starting and stopping the engine process |
 | `verbatimlib/speedtest.py` | The speed test |
