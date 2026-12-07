@@ -5,8 +5,9 @@
 #
 # The speech engine: speech-to-text, speech detection, speaker separation and
 # noise reduction, all through ONNX Runtime (bundled inside the wheel).
-# Pinned to the version the pipeline was written and tested against.
-sherpa-onnx==1.13.8
+# Pinned to the version the pipeline was tested against (2.0 splits its
+# libraries into sherpa-onnx-core, which pip brings in with it).
+sherpa-onnx==2.0.3
 numpy>=1.26,<3
 # A static ffmpeg, so "any audio or video format" needs nothing installed.
 imageio-ffmpeg>=0.5.1,<1

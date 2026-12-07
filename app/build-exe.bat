@@ -66,7 +66,11 @@ echo       miniaudio did not install - read along plays through winsound instead
 :madone
 if /i not "%VERBATIM_GPU%"=="cuda" goto :nogpu
 echo       Swapping in the NVIDIA CUDA build of the speech engine ^(experimental^)...
-"%VPY%" -m pip install --only-binary :all: --force-reinstall "sherpa-onnx==1.13.8+cuda12.cudnn9" -f https://k2-fsa.github.io/sherpa/onnx/cuda.html >> "%LOG%" 2>&1
+rem The CUDA build is one self-contained wheel and is published a little
+rem behind the normal one, so it has its own pin. The normal engine and its
+rem sherpa-onnx-core half come out first: both write into sherpa_onnx\lib.
+"%VPY%" -m pip uninstall -y sherpa-onnx sherpa-onnx-core >> "%LOG%" 2>&1
+"%VPY%" -m pip install --only-binary :all: "sherpa-onnx==2.0.1+cuda12.cudnn9" -f https://k2-fsa.github.io/sherpa/onnx/cuda.html >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail
 :nogpu
 
