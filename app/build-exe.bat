@@ -64,6 +64,16 @@ goto :madone
 :noma
 echo       miniaudio did not install - read along plays through winsound instead.
 :madone
+REM  Anthropic's library, for the optional AI (off unless switched on in the
+REM  program). Without it the Claude option says it is missing; nothing else changes.
+set "AI_FLAGS="
+"%VPY%" -m pip install --only-binary :all: "anthropic>=2,<3" >> "%LOG%" 2>&1
+if errorlevel 1 goto :noai
+set "AI_FLAGS=--collect-all anthropic"
+goto :aidone
+:noai
+echo       anthropic did not install - the optional AI's Claude option will be off.
+:aidone
 if /i not "%VERBATIM_GPU%"=="cuda" goto :nogpu
 echo       Swapping in the NVIDIA CUDA build of the speech engine ^(experimental^)...
 rem The CUDA build is one self-contained wheel and is published a little
@@ -105,6 +115,7 @@ if exist "%~dp0dist" rmdir /s /q "%~dp0dist"
   --hidden-import tkinter.filedialog ^
   --hidden-import tkinter.messagebox ^
   %MA_FLAGS% ^
+  %AI_FLAGS% ^
   --exclude-module pytest ^
   "%~dp0verbatim_app.py" >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail

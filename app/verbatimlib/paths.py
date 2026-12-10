@@ -6,9 +6,10 @@ import os
 import sys
 
 APP = "Verbatim"
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 SETTINGS_NAME = "verbatim-settings.json"
 MODELS_NAME = "verbatim-models"
+AI_NAME = "verbatim-ai.json"
 
 
 def app_dir() -> str:
@@ -84,6 +85,11 @@ def models_dirs() -> list:
 
 def settings_path() -> str:
     return os.path.join(data_dir(), SETTINGS_NAME)
+
+
+def ai_path() -> str:
+    """The optional AI's own settings file (its on/off switch and the API key)."""
+    return os.path.join(data_dir(), AI_NAME)
 
 
 def load_settings() -> dict:

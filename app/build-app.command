@@ -113,6 +113,14 @@ if "$VPY" -m pip install --only-binary :all: "miniaudio>=1.59,<2"; then
 else
   echo "      (miniaudio did not install - read along plays through afplay instead)"
 fi
+# Anthropic's library, for the optional AI (off unless switched on in the app).
+# Without it the app is unchanged except that the Claude option says it is missing.
+AI_FLAGS=""
+if "$VPY" -m pip install --only-binary :all: "anthropic>=2,<3"; then
+  AI_FLAGS="--collect-all anthropic"
+else
+  echo "      (anthropic did not install - the optional AI's Claude option will be off)"
+fi
 
 echo "[4/8] Checking the code before packaging..."
 "$VPY" -c "import sys; sys.path.insert(0,'.'); import sherpa_onnx, imageio_ffmpeg, numpy; import verbatimlib.ui, verbatimlib.engine, verbatimlib.export, verbatimlib.selftest; print('      imports ok')" \
@@ -146,6 +154,7 @@ rm -rf "$HERE/build" "$HERE/dist"
   --hidden-import tkinter.filedialog \
   --hidden-import tkinter.messagebox \
   $MA_FLAGS \
+  $AI_FLAGS \
   --exclude-module pytest \
   "$HERE/verbatim_app.py" || die "PyInstaller failed - see the log above."
 [ -d "$HERE/dist/Verbatim.app" ] || die "dist/Verbatim.app was not produced."

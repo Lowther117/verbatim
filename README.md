@@ -2,7 +2,7 @@
 
 > **Where things are.** The files you double-click are here at the top. The program itself is in the `app` folder, and anything built lands in `app/dist`. Commands and file names mentioned below are run from, or found in, the `app` folder.
 
-Turn any audio or video file of English speech into text, with each speaker labelled. Queue up as many recordings as you like and it works through them one after another. Everything runs on your own computer: no audio, text or file name is sent anywhere, and there is no account, key or subscription.
+Turn any audio or video file of English speech into text, with each speaker labelled. Queue up as many recordings as you like and it works through them one after another. Everything runs on your own computer: no audio, text or file name is sent anywhere, and there is no account, key or subscription. The one exception is the [optional AI](#optional-ai), which is off unless you switch it on.
 
 Windows and macOS.
 
@@ -94,6 +94,20 @@ The recording is decoded once, the first time you press Read, to a plain WAV in 
 
 Playback uses [miniaudio](https://github.com/irmen/pyminiaudio) when it is installed (the run and build scripts try it), which keeps the audio gapless; without it each sentence plays through the system player (afplay on a Mac, winsound on Windows) with a tiny gap between sentences.
 
+## Optional AI
+
+Off by default, and while it is off there is no AI button or menu anywhere in the window: the only trace is **File > Optional AI…**, which is where you switch it on. Verbatim does everything else without it and without a connection.
+
+Switched on, an **Ask AI…** button appears above a finished transcript (and the same thing in the File menu). Its window offers **Summary and action points**, **Summary only** and **Action points only**, or you type your own question, and follow-up questions carry on the same conversation. The reply can be copied or saved as a text file.
+
+- **What is sent:** the text of the one transcript you are looking at, with its speaker labels and times, plus your question. Never the audio, and nothing until you press a button in that window. **Show the text that goes** shows exactly what will be sent, and the window says where it is going and roughly what it will cost first.
+- **Where it goes:** to Anthropic's Claude under your own API key (from console.anthropic.com; there is no free tier, so it costs a little per use), or to a model running on this computer through [Ollama](https://ollama.com), in which case nothing leaves the machine and it costs nothing.
+- **The key** is kept in `verbatim-ai.json` beside the other settings, readable only by you, and is never part of the app or this repository. Switching the AI off keeps the key but removes the button.
+- **Cost:** an hour of speech is roughly 12,000 to 15,000 tokens, so a summary on the default model is a few pence. Opus 5.5 is the default (about $4 in, $20 out per million tokens when this was written, 10 December 2026); Haiku 5.5 is the cheap one, Fable 5.2 the dearest.
+- **Limits:** one request holds about 300,000 tokens (around 20 hours of speech); a longer transcript is cut and the window says so. The answer is a draft written from the transcript, so it inherits any mishearing in it. Check names, dates and figures against the recording.
+
+The Claude route needs the `anthropic` package, which the run and build scripts try to install; if it is missing the settings window says so and the rest of the app is unaffected. A standalone build is about 27 MB larger for it.
+
 ## Speed, and using the graphics processor
 
 **Speed > Test this computer…** times the different ways of running on two minutes of sample audio and keeps whichever is quickest on that computer. It is worth doing once per machine, because none of this can be decided from a specification sheet:
@@ -141,6 +155,7 @@ Each file is transcribed in a separate engine process, so Stop is instant, the w
 | `verbatimlib/export.py` | The seven output formats |
 | `verbatimlib/ui.py` | The window |
 | `verbatimlib/readalong.py` | Read along: plays the recording a sentence at a time with each word's time |
+| `verbatimlib/aiassist.py` | The optional AI: settings, the request and the Ask window (same file as Mailex and findex) |
 | `verbatimlib/readaloud.py` | Playback, highlight and RSVP (same file as Lectern) |
 | `verbatimlib/cli.py` | Command line |
 | `verbatimlib/proc.py` | Starting and stopping the engine process |
@@ -149,7 +164,7 @@ Each file is transcribed in a separate engine process, so Stop is instant, the w
 | `verbatimlib/theme.py` | Shared house theme - Phosphor purple (default), Dark, Light (same file as the other apps) |
 | `ensure_python.ps1` | Finds or installs Python on Windows |
 
-Settings (`verbatim-settings.json`), downloaded models and any crash log live beside the app, never inside it. If that folder cannot be written to (the app is in `/Applications` or `Program Files`), they go to the per-user application data folder instead; Help > About shows which.
+Settings (`verbatim-settings.json`, and `verbatim-ai.json` if you switch the optional AI on), downloaded models and any crash log live beside the app, never inside it. If that folder cannot be written to (the app is in `/Applications` or `Program Files`), they go to the per-user application data folder instead; Help > About shows which.
 
 ## Limits
 

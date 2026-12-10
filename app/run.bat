@@ -32,6 +32,11 @@ if exist "%VENV%\.miniaudio-tried" goto :launch
 "%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "miniaudio>=1.59,<2" >nul 2>&1
 type nul > "%VENV%\.miniaudio-tried"
 :launch
+REM  Anthropic's library, for the optional AI: tried once, and the program is the same without it.
+if exist "%VENV%\.anthropic-tried" goto :go
+"%VENV%\Scripts\python.exe" -m pip install --only-binary :all: "anthropic>=2,<3" >nul 2>&1
+type nul > "%VENV%\.anthropic-tried"
+:go
 if "%~1"=="" goto :window
 REM  with arguments (transcribe, fetch, models, selftest) stay in this console
 "%VENV%\Scripts\python.exe" "%~dp0verbatim.py" %*

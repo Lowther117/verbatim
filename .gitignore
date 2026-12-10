@@ -17,6 +17,7 @@ build-mac-log.txt
 verbatim-selftest.txt
 verbatim-crash.log
 verbatim-settings.json
+verbatim-ai.json
 
 # python
 __pycache__/

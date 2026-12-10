@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
-from . import audio, export, models, paths, proc, readalong, theme
+from . import aiassist, audio, export, models, paths, proc, readalong, theme
 
 try:  # optional: native drag and drop. The window works without it.
     from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore
@@ -79,6 +79,13 @@ the speed, Ctrl+R shows or hides the RSVP panel (Ctrl on a Mac too).
 COMING BACK TO A TRANSCRIPT
 Tick JSON under "Save each transcript as" and the saved .json file can be reopened later (File > Open saved \
 transcript) to rename speakers or save other formats without transcribing again.
+
+OPTIONAL AI
+Off unless you switch it on (File > Optional AI), and while it is off there is no AI button or menu anywhere. \
+On, an "Ask AI" button appears above a finished transcript: it can write a summary and the action points, or \
+answer your own questions about what was said. That is the one thing here that can send text off this computer \
+- to Anthropic under your own API key, or to a model running on this computer if you choose that instead - and \
+only when you press a button in its window, which shows the text first. The audio never goes anywhere.
 
 SHORTCUTS
 {KEY}+O add files, {KEY}+Enter start, Esc stop, {KEY}+D light/dark, Delete remove from the queue."""
@@ -145,6 +152,24 @@ class _BarHost:
         self.last_log = str(msg)
 
 
+AI_SYSTEM = """You are helping someone work with the transcript of an audio or video recording. The transcript was made \
+by speech recognition software on their own computer, so it has mistakes: words are misheard, names are misspelt, and \
+now and then a speaker label is wrong. Where a passage looks garbled, say so rather than guess at what was meant, and \
+do not correct a name unless the transcript itself makes it certain. Speakers are labelled as the transcript labels \
+them (Speaker 1, or a name the user typed in). Times are given as in the transcript."""
+
+_AI_ACTIONS = ("List the action points from this recording, one per line, as: who - what - by when. Include only things \
+someone actually agreed or was asked to do in the recording, give the time it was said, and write 'not stated' where \
+the person or the date was not said. If there are none, say so.")
+_AI_SUMMARY = ("Summarise this recording: what it was, then the main points in the order they came up, saying who \
+said what where it matters. Then list any decisions that were made and any questions left open.")
+AI_PRESETS = [
+    ("Summary and action points", _AI_SUMMARY + "\n\nThen, under the heading Action points: " + _AI_ACTIONS),
+    ("Summary only", _AI_SUMMARY),
+    ("Action points only", _AI_ACTIONS),
+]
+
+
 class App:
     def __init__(self, root: tk.Misc, files: Optional[List[str]] = None):
         self.root = root
@@ -179,6 +204,7 @@ class App:
         self._track_key = None                              # (item id, id of its result) it was built from
         self.hl: Optional[readalong.TranscriptHighlighter] = None
         self._listen = bool(self.settings.get("readalong_show", False))
+        self.ai_on = aiassist.enabled(paths.ai_path())     # off: no AI button or menu entry exists
 
         s = self.settings
         self.v_model = tk.StringVar()
@@ -251,6 +277,10 @@ class App:
         f.add_command(label="Default save folder…", command=self.choose_save_dir)
         f.add_command(label="Reset save folder to Downloads", command=self.reset_save_dir)
         f.add_command(label="Open save folder", command=lambda: self._open_folder(self.save_dir()))
+        f.add_separator()
+        if self.ai_on:
+            f.add_command(label="Ask AI about this transcript…", command=self.ask_ai)
+        f.add_command(label="Optional AI…", command=self.ai_settings)
         if not MAC:  # a Mac has Quit in the application menu already
             f.add_separator()
             f.add_command(label="Quit", accelerator=f"{KEY}+Q", command=self.on_close)
@@ -363,6 +393,9 @@ class App:
         self.btn_rename.pack(side="right", padx=(0, 6))
         self.btn_listen = ttk.Button(tools, text="Read along", command=self.toggle_listen)
         self.btn_listen.pack(side="right", padx=(0, 6))
+        self.btn_ai: Optional[ttk.Button] = None     # made only when the optional AI is switched on
+        self._tools = tools
+        self._ai_button()
         wrap = ttk.Frame(tframe)
         wrap.pack(fill="both", expand=True)
         self._text_wrap = wrap
@@ -1250,6 +1283,8 @@ class App:
                         "saved to the save folder.\n", ("dim",))])
         for b in (self.btn_rename, self.btn_copy, self.btn_saveas, self.btn_removed, self.btn_folder):
             b.configure(state="disabled")
+        if self.btn_ai is not None:
+            self.btn_ai.configure(state="disabled")
         self.btn_removed.configure(text="Removed")
         self._after_show(None)
 
@@ -1260,6 +1295,8 @@ class App:
         t = item.result
         have = t is not None
         self.btn_copy.configure(state="normal" if have else "disabled")
+        if self.btn_ai is not None:
+            self.btn_ai.configure(state="normal" if have else "disabled")
         self.btn_saveas.configure(state="normal" if have else "disabled")
         self.btn_folder.configure(state="normal" if (item.outputs or item.folder) else "disabled")
         self.btn_rename.configure(state="normal" if (have and t.get("speakers")) else "disabled")
@@ -1435,6 +1472,48 @@ class App:
         used = {s.get("speaker") for s in t["segments"]}
         t["speakers"] = {k: v for k, v in t["speakers"].items() if k in used}
         self._resave(item, "Speaker changed and the files re-saved.")
+
+    # --- the optional AI ------------------------------------------------------------
+
+    def _ai_button(self):
+        """The Ask AI button exists only while the AI is switched on."""
+        if self.ai_on and self.btn_ai is None:
+            self.btn_ai = ttk.Button(self._tools, text="Ask AI…", command=self.ask_ai)
+            self.btn_ai.pack(side="right", padx=(0, 6))
+            self.btn_ai.configure(state="normal" if self._current_result() else "disabled")
+        elif not self.ai_on and self.btn_ai is not None:
+            self.btn_ai.destroy()
+            self.btn_ai = None
+
+    def ai_settings(self):
+        aiassist.open_settings(self.root, paths.APP, paths.ai_path(), self.c, on_change=self._ai_changed)
+
+    def _ai_changed(self, on: bool):
+        self.ai_on = bool(on)
+        old = list(self.menus)
+        self._build_menu()
+        for menu in old:                      # the menus just replaced, or they linger unseen
+            try:
+                menu.destroy()
+            except tk.TclError:
+                pass
+        self._recolor()
+        self._ai_button()
+        self.set_status("The AI is switched on: Ask AI is above the transcript." if on else "The AI is switched off.")
+
+    def ask_ai(self):
+        if not self.ai_on:
+            return
+        item = self._current_result()
+        if not item:
+            messagebox.showinfo(paths.APP, "Pick a finished transcript in the queue first.", parent=self.root)
+            return
+        name = os.path.basename(item.path)
+        folder = item.folder if os.path.isdir(item.folder) else self.save_dir()
+        aiassist.AskWindow(self.root, paths.APP, paths.ai_path(), self.c, f"Ask AI - {name}",
+                           [(f"Transcript of {name}", export.to_txt(item.result, True))], "the transcript",
+                           AI_SYSTEM, AI_PRESETS, save_dir=folder,
+                           save_name=(item.stem or export.safe_stem(item.path)) + " - summary", ui_font=self.ui)
 
     def _current_result(self) -> Optional[Item]:
         item = self.items.get(self.shown) if self.shown else None
