@@ -13,11 +13,14 @@ REM  Which speech model is baked in:  set VERBATIM_BAKE=parakeet-v2  (default)
 REM  Any id from "verbatim models" works; "none" bakes only the small helper
 REM  models and the app downloads a speech model on first use instead.
 REM
-REM  NVIDIA graphics card (experimental, not tested by the author):
-REM      set VERBATIM_GPU=cuda
-REM  swaps in the CUDA build of the speech engine. The PC also needs the
-REM  CUDA 12 and cuDNN 9 runtimes installed. Afterwards run the speed test in
-REM  the app (Models menu): it uses the graphics card only if it is quicker.
+REM  NVIDIA graphics card (experimental, not tested by the author): when the
+REM  PC has an NVIDIA card AND the CUDA 12 and cuDNN 9 runtimes are installed
+REM  (cudart64_12.dll and cudnn64_9.dll on the PATH), the CUDA build of the
+REM  speech engine is swapped in by itself; if that fails the normal one is
+REM  put back. To force it:  set VERBATIM_GPU=cuda   To never use it:
+REM  set VERBATIM_GPU=cpu   Afterwards run the speed test in the app
+REM  (Speed menu): it uses the graphics card only if it is quicker, and the
+REM  engine falls back to the processor whenever the card cannot be used.
 REM ---------------------------------------------------------------------------
 cd /d "%~dp0"
 set "LOG=%~dp0build-win-log.txt"
@@ -74,6 +77,15 @@ goto :aidone
 :noai
 echo       anthropic did not install - the optional AI's Claude option will be off.
 :aidone
+set "GPU_AUTO="
+if defined VERBATIM_GPU goto :gpuchosen
+where nvidia-smi >nul 2>&1 || goto :gpuchosen
+where cudart64_12.dll >nul 2>&1 || goto :gpuchosen
+where cudnn64_9.dll >nul 2>&1 || goto :gpuchosen
+set "VERBATIM_GPU=cuda"
+set "GPU_AUTO=1"
+echo       NVIDIA card with the CUDA 12 and cuDNN 9 runtimes found.
+:gpuchosen
 if /i not "%VERBATIM_GPU%"=="cuda" goto :nogpu
 echo       Swapping in the NVIDIA CUDA build of the speech engine ^(experimental^)...
 rem The CUDA build is one self-contained wheel and is published a little
@@ -81,6 +93,10 @@ rem behind the normal one, so it has its own pin. The normal engine and its
 rem sherpa-onnx-core half come out first: both write into sherpa_onnx\lib.
 "%VPY%" -m pip uninstall -y sherpa-onnx sherpa-onnx-core >> "%LOG%" 2>&1
 "%VPY%" -m pip install --only-binary :all: "sherpa-onnx==2.0.1+cuda12.cudnn9" -f https://k2-fsa.github.io/sherpa/onnx/cuda.html >> "%LOG%" 2>&1
+if not errorlevel 1 goto :nogpu
+if not defined GPU_AUTO goto :fail
+echo       The CUDA build did not install - putting the normal engine back.
+"%VPY%" -m pip install --only-binary :all: -r requirements.txt >> "%LOG%" 2>&1
 if errorlevel 1 goto :fail
 :nogpu
 

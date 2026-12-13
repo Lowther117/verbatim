@@ -24,6 +24,9 @@ from __future__ import annotations
 import json
 import os
 import queue
+import re
+import subprocess
+import sys
 import threading
 import urllib.error
 import urllib.parse
@@ -129,6 +132,101 @@ def enabled(path):
     return bool(load(path).get("ai_enabled"))
 
 
+# ------------------------------------------------------- the local model
+# Ollama runs a model on whatever this computer has - Apple's graphics on a
+# Mac, an NVIDIA or AMD card on a PC - and on the processor alone where there
+# is none, so nothing here has to choose. What does have to suit the machine
+# is the size of the model and how much text it is given at once: on an 8 GB
+# computer a 4-billion-parameter model (about 3.3 GB) leaves room for the
+# system and this app, and Ollama's own default reads only about 4,000 tokens,
+# quietly dropping the rest. So the amount of text read is set for each
+# request, as much as the text needs and the memory allows.
+LOCAL_SUGGEST = ((14, "gemma3:4b"), (28, "gemma3:12b"), (10 ** 6, "gemma3:27b"))   # (memory below, GB) -> model
+LOCAL_REPLY_TOKENS = 1536               # room kept for the answer
+
+
+def ram_gb():
+    """This computer's memory in GB (0 when it cannot be read)."""
+    try:
+        if sys.platform == "darwin":
+            out = subprocess.run(["sysctl", "-n", "hw.memsize"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.DEVNULL, timeout=5).stdout
+            return int(out.decode().strip()) / 2 ** 30
+        if sys.platform.startswith("win"):
+            import ctypes
+
+            class _Mem(ctypes.Structure):
+                _fields_ = [("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                            ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                            ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                            ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                            ("ullAvailExtendedVirtual", ctypes.c_ulonglong)]
+            m = _Mem()
+            m.dwLength = ctypes.sizeof(_Mem)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m)):
+                return m.ullTotalPhys / 2 ** 30
+            return 0.0
+        return os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") / 2 ** 30
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def local_suggestion(gb=None):
+    """The model to suggest pulling: the largest that suits this much memory."""
+    gb = ram_gb() if gb is None else gb
+    for below, name in LOCAL_SUGGEST:
+        if gb < below:
+            return name
+    return LOCAL_SUGGEST[-1][1]
+
+
+def local_context_cap(gb=None):
+    """The most tokens a local model is given at once. Each token held costs
+    memory on top of the model itself, so an 8 GB computer stops at 8,192."""
+    gb = ram_gb() if gb is None else gb
+    if gb and gb < 12:
+        return 8192
+    if gb and gb < 24:
+        return 16384
+    return 32768
+
+
+def send_budget(cfg):
+    """How many tokens of material one request can carry."""
+    if cfg.get("ai_provider") == "local":
+        return max(1000, local_context_cap() - LOCAL_REPLY_TOKENS - 1500)
+    return MAX_SEND_TOKENS
+
+
+def local_models(url, timeout=4):
+    """The chat models Ollama has pulled, by name (None if it cannot be asked)."""
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/tags", timeout=timeout) as r:
+            data = json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:  # noqa: BLE001
+        return None
+    names = [m.get("name") or m.get("model") or "" for m in data.get("models") or []]
+    return [n for n in names if n and "embed" not in n.lower()]
+
+
+def pick_local_model(names, gb=None):
+    """With no model named in the settings: the suggested one if it is
+    pulled, else the largest pulled model that is not bigger than it."""
+    if not names:
+        return ""
+    want = local_suggestion(gb)
+    for n in names:
+        if n == want or n == want + ":latest":
+            return n
+
+    def size(n):
+        m = re.search(r"(\d+(?:\.\d+)?)b\b", n.lower())
+        return float(m.group(1)) if m else 0.0
+    limit = size(want) or 4.0
+    fits = [n for n in names if 0 < size(n) <= limit]
+    return max(fits, key=size) if fits else names[0]
+
+
 def sdk_available():
     try:
         import anthropic  # noqa: F401
@@ -142,9 +240,7 @@ def ready(cfg):
     if not cfg.get("ai_enabled"):
         return False, "The AI is switched off."
     if cfg.get("ai_provider") == "local":
-        if not (cfg.get("ai_local_model") or "").strip():
-            return False, "No local model name is set in the AI settings."
-        return True, ""
+        return True, ""             # with no model named, the one Ollama has that suits this computer is used
     if not sdk_available():
         return False, ("This copy was built without the Anthropic library, so the Claude option is not "
                        "available. A model on this computer still is.")
@@ -159,8 +255,9 @@ def destination(cfg):
         url = cfg.get("ai_local_url") or ""
         host = urllib.parse.urlparse(url).hostname or ""
         if host in ("localhost", "127.0.0.1", "::1"):
-            return (f"Goes to the model '{cfg.get('ai_local_model')}' running on this computer. "
-                    "Nothing leaves the machine."), False
+            name = (cfg.get("ai_local_model") or "").strip()
+            which = f"the model '{name}'" if name else "a model chosen from those Ollama has"
+            return f"Goes to {which} running on this computer. Nothing leaves the machine.", False
         return f"Goes to the model server at {host}, which is NOT this computer.", True
     return (f"Goes to Anthropic's servers (api.anthropic.com) to be answered by {cfg.get('ai_model') or DEFAULT_MODEL}, "
             "under your own API key and Anthropic's commercial terms. It leaves this computer."), True
@@ -191,7 +288,8 @@ def estimate(cfg, chars):
     reading it costs."""
     n = tokens_of(chars)
     if cfg.get("ai_provider") == "local":
-        return f"About {n:,} tokens. A local model costs nothing, but may not manage this much text."
+        return (f"About {n:,} tokens. A local model costs nothing; this computer gives it up to "
+                f"{local_context_cap():,} tokens at once.")
     model = (cfg.get("ai_model") or DEFAULT_MODEL).strip()
     r = _rates(model, n)
     if not r:
@@ -343,14 +441,46 @@ def _msg(e):
         return str(e)
 
 
-def _ask_local(cfg, system, context, turns):
-    url = (cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]).rstrip("/") + "/api/chat"
+def local_request(cfg, system, context, turns, names=None):
+    """The body sent to Ollama, and a cautious guess at the tokens in its
+    messages. names: the pulled models, when no model is named in the settings."""
     model = (cfg.get("ai_local_model") or "").strip()
+    if not model:
+        url = cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]
+        names = local_models(url) if names is None else names
+        if names is None:
+            raise AIError(f"Could not reach the local model server at {url}. Is Ollama running?")
+        model = pick_local_model(names)
+        if not model:
+            raise AIError("Ollama has no model pulled yet. For this computer, run this in a terminal, then try again: "
+                          f"ollama pull {local_suggestion()}")
     msgs = [{"role": "system", "content": system}]
     for m in _messages(context, turns, False):
         c = m["content"]
         msgs.append({"role": m["role"], "content": c if isinstance(c, str) else "\n\n".join(b["text"] for b in c)})
-    body = json.dumps({"model": model, "stream": False, "messages": msgs}).encode()
+    guess = tokens_of(sum(len(m["content"]) for m in msgs))
+    need = guess + LOCAL_REPLY_TOKENS
+    ctx = min(local_context_cap(), max(4096, -(-need // 1024) * 1024))
+    body = {"model": model, "stream": False, "messages": msgs, "options": {"num_ctx": ctx}}
+    return body, guess
+
+
+def _cut_note(body, data, guess):
+    """"" or a line saying the model was given less than all of it. Ollama
+    drops what does not fit without saying so; what it reports reading is
+    then far below the guess (which runs high, at 3 letters a token)."""
+    read = data.get("prompt_eval_count")
+    if guess + LOCAL_REPLY_TOKENS > body["options"]["num_ctx"] and isinstance(read, int) and read < 0.6 * guess:
+        return (f"The conversation is longer than this computer gives a local model at once "
+                f"({body['options']['num_ctx']:,} tokens), so the model did not see all of it.")
+    return ""
+
+
+def _ask_local(cfg, system, context, turns):
+    url = (cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]).rstrip("/") + "/api/chat"
+    request, guess = local_request(cfg, system, context, turns)
+    model = request["model"]
+    body = json.dumps(request).encode()
     req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
     try:
         with urllib.request.urlopen(req, timeout=900) as r:
@@ -365,7 +495,7 @@ def _ask_local(cfg, system, context, turns):
     text = ((data.get("message") or {}).get("content") or "").strip()
     if not text:
         raise AIError("The local model returned nothing.")
-    return {"text": text, "model": model + " (local)", "note": "", "usage": None}
+    return {"text": text, "model": model + " (local)", "note": _cut_note(request, data, guess), "usage": None}
 
 
 # ============================================================== the windows
@@ -449,9 +579,14 @@ def open_settings(parent, app_name, path, palette, on_change=None):
     ttk.Label(row, text="Address", style="Field.TLabel").pack(side="left")
     ttk.Entry(row, textvariable=v["ai_local_url"], width=28).pack(side="left", padx=(6, 14))
     ttk.Label(row, text="Model name", style="Field.TLabel").pack(side="left")
-    ttk.Entry(row, textvariable=v["ai_local_model"], width=20).pack(side="left", padx=6)
-    ttk.Label(sub, text="Needs Ollama installed and the model pulled. Slower and weaker than Claude, and it reads far less "
-                        "text at once, but private.", style="Dim.TLabel", wraplength=620, justify="left").pack(anchor="w", pady=(2, 0))
+    box_local = ttk.Combobox(row, textvariable=v["ai_local_model"], width=22)
+    box_local.pack(side="left", padx=6)
+    gb = ram_gb()
+    ttk.Label(sub, text="Needs Ollama installed and a model pulled. Left empty, the one that suits this computer is used. "
+                        f"For {gb:.0f} GB of memory: ollama pull {local_suggestion(gb)}. Ollama uses the graphics "
+                        "processor where there is one and the processor where there is not. Slower and weaker than "
+                        f"Claude, and it reads at most {local_context_cap(gb):,} tokens at once here, but private.",
+              style="Dim.TLabel", wraplength=620, justify="left").pack(anchor="w", pady=(2, 0))
     lbl_test = ttk.Label(a, style="Dim.TLabel", wraplength=650, justify="left")
     inbox: "queue.Queue" = queue.Queue()
 
@@ -472,6 +607,19 @@ def open_settings(parent, app_name, path, palette, on_change=None):
         except queue.Empty:
             pass
         win.after(100, pump)
+
+    pulled = {}                         # filled by a worker; read here, on Tk's own thread
+
+    def show_pulled():
+        if not win.winfo_exists():
+            return
+        if "names" not in pulled:
+            win.after(200, show_pulled)
+            return
+        box_local.configure(values=pulled["names"])
+    url_now = v["ai_local_url"].get().strip() or DEFAULTS["ai_local_url"]
+    threading.Thread(target=lambda: pulled.update(names=local_models(url_now, timeout=2) or []), daemon=True).start()
+    win.after(200, show_pulled)
 
     def test():
         new = dict(gather(), ai_enabled=True)
@@ -534,7 +682,8 @@ class AskWindow:
         self.cfg = load(path)
         self.system = system.strip() + "\n\n" + RULES
         self.save_dir, self.save_name = save_dir, save_name
-        self.context, kept, left, cut = fit(parts)
+        budget = send_budget(self.cfg)
+        self.context, kept, left, cut = fit(parts, budget)
         left = list(left) + list(left_out)
         self.turns = []                      # [(role, text)]
         self.busy = False
@@ -556,7 +705,7 @@ class AskWindow:
         warn = []
         if left:
             warn.append(f"NOT included: {len(left):,} of the {what}, which would not fit in one request (the limit here "
-                        f"is about {MAX_SEND_TOKENS:,} tokens). The answer covers only what was sent. Select fewer, or "
+                        f"is about {budget:,} tokens). The answer covers only what was sent. Select fewer, or "
                         "narrow the list, to choose which.")
         if cut:
             warn.append("Too long to send whole, so only the first part goes: " + ", ".join(cut[:3]) + ".")
