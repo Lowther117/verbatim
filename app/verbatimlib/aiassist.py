@@ -23,11 +23,15 @@ from __future__ import annotations
 
 import json
 import os
+import platform
 import queue
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -448,12 +452,15 @@ def local_request(cfg, system, context, turns, names=None):
     if not model:
         url = cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]
         names = local_models(url) if names is None else names
+        if names is None and wake(url):
+            names = local_models(url)
         if names is None:
-            raise AIError(f"Could not reach the local model server at {url}. Is Ollama running?")
+            raise AIError(f"Could not reach the local model server at {url}. Ollama is not running, or not installed: "
+                          "the AI settings can set it up for you.")
         model = pick_local_model(names)
         if not model:
-            raise AIError("Ollama has no model pulled yet. For this computer, run this in a terminal, then try again: "
-                          f"ollama pull {local_suggestion()}")
+            raise AIError("Ollama has no model yet. The AI settings can download one for you (Set up the local model "
+                          f"for me), or run this in a terminal: ollama pull {local_suggestion()}")
     msgs = [{"role": "system", "content": system}]
     for m in _messages(context, turns, False):
         c = m["content"]
@@ -477,25 +484,377 @@ def _cut_note(body, data, guess):
 
 
 def _ask_local(cfg, system, context, turns):
-    url = (cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]).rstrip("/") + "/api/chat"
+    base = (cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]).rstrip("/")
+    url = base + "/api/chat"
     request, guess = local_request(cfg, system, context, turns)
     model = request["model"]
     body = json.dumps(request).encode()
-    req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=900) as r:
-            data = json.loads(r.read().decode("utf-8", "replace"))
-    except urllib.error.HTTPError as e:
-        detail = e.read().decode("utf-8", "replace")[:300]
-        raise AIError(f"The local model server returned an error ({e.code}): {detail}")
-    except (urllib.error.URLError, OSError) as e:
-        raise AIError(f"Could not reach the local model server at {url}. Is Ollama running? ({e})")
-    except ValueError:
-        raise AIError("The local model server sent back something that was not understood.")
+    data = None
+    for attempt in (1, 2):
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=900) as r:
+                data = json.loads(r.read().decode("utf-8", "replace"))
+            break
+        except urllib.error.HTTPError as e:
+            detail = e.read().decode("utf-8", "replace")[:300]
+            if e.code == 404 and "not found" in detail.lower():
+                raise AIError(f"Ollama does not have the model '{model}'. The AI settings can download one for you "
+                              "(Set up the local model for me).")
+            raise AIError(f"The local model server returned an error ({e.code}): {detail}")
+        except (urllib.error.URLError, OSError) as e:
+            # installed but not running: start it once and try again
+            if attempt == 1 and not server_up(base) and wake(base):
+                continue
+            raise AIError(f"Could not reach the local model server at {url}. Ollama is not running, or not installed: "
+                          f"the AI settings can set it up for you. ({e})")
+        except ValueError:
+            raise AIError("The local model server sent back something that was not understood.")
+    if data is None:
+        raise AIError("The local model server sent back nothing.")
     text = ((data.get("message") or {}).get("content") or "").strip()
     if not text:
         raise AIError("The local model returned nothing.")
     return {"text": text, "model": model + " (local)", "note": _cut_note(request, data, guess), "usage": None}
+
+
+# ============================================== setting the local model up
+# So that "a model on this computer" needs no terminal: find Ollama, install
+# it if it is missing, start it if it is not running, and download a model
+# that suits this computer's memory. Every step that downloads or installs
+# anything is listed and agreed to first (setup_plan), and nothing here runs
+# unless the button in the settings window is pressed.
+#
+# Ollama's own installers are used, from its release page on GitHub (with
+# its website as the second source), and checked before they are run: on a
+# Mac the app must pass Apple's notarisation check, on Windows the installer
+# must carry a valid signature. Neither installer needs an administrator.
+# Sizes are as of Ollama 0.40 (December 2026) and only used for the summary.
+OLLAMA_SOURCES = ("https://github.com/ollama/ollama/releases/latest/download/", "https://ollama.com/download/")
+OLLAMA_FILE = {"darwin": "Ollama.dmg", "win32": "OllamaSetup.exe"}
+OLLAMA_DOWNLOAD_GB = {"darwin": 0.25, "win32": 2.1}
+OLLAMA_DISK_GB = {"darwin": 1.0, "win32": 6.5}          # the download plus what it unpacks to
+MODEL_GB = {"gemma3:4b": 3.3, "gemma3:12b": 8.1, "gemma3:27b": 17.0}
+_NO_WINDOW = 0x08000000                                  # Windows: run a helper without a console flashing up
+
+
+def _platform():
+    return "win32" if sys.platform.startswith("win") else sys.platform
+
+
+def is_this_computer(url):
+    return (urllib.parse.urlparse(url or "").hostname or "") in ("localhost", "127.0.0.1", "::1")
+
+
+def server_up(url, timeout=2):
+    """Is an Ollama server answering at url?"""
+    try:
+        with urllib.request.urlopen(url.rstrip("/") + "/api/version", timeout=timeout) as r:
+            return r.status == 200
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def ollama_paths():
+    """{"cli": the ollama program or "", "app": the desktop app or ""}."""
+    home = os.path.expanduser("~")
+    cli = shutil.which("ollama") or ""
+    if not cli and not sys.platform.startswith("win"):
+        # an app started from the Finder or a launcher does not get the terminal's PATH, which is where
+        # Homebrew and Ollama's own link put the command
+        for c in ("/opt/homebrew/bin/ollama", "/usr/local/bin/ollama", "/usr/bin/ollama"):
+            if os.path.isfile(c) and os.access(c, os.X_OK):
+                cli = c
+                break
+    app = ""
+    if sys.platform == "darwin":
+        for a in ("/Applications/Ollama.app", os.path.join(home, "Applications", "Ollama.app")):
+            if os.path.isdir(a):
+                app = a
+                inner = os.path.join(a, "Contents", "Resources", "ollama")
+                if not cli and os.path.isfile(inner):
+                    cli = inner
+                break
+    elif sys.platform.startswith("win"):
+        base = os.path.join(os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local"), "Programs", "Ollama")
+        if os.path.isfile(os.path.join(base, "ollama app.exe")):
+            app = os.path.join(base, "ollama app.exe")
+        if not cli and os.path.isfile(os.path.join(base, "ollama.exe")):
+            cli = os.path.join(base, "ollama.exe")
+    return {"cli": cli, "app": app}
+
+
+def start_ollama(url, wait=60, cancel=None):
+    """Start an installed Ollama and wait until it answers. True when it does."""
+    if server_up(url):
+        return True
+    found = ollama_paths()
+    try:
+        if sys.platform == "darwin" and found["app"]:
+            subprocess.Popen(["open", "-g", "-a", found["app"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL)
+        elif sys.platform.startswith("win") and found["app"]:
+            subprocess.Popen([found["app"]], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=0x00000008 | 0x00000200, close_fds=True)     # detached, its own process group
+        elif found["cli"]:
+            kw = {"creationflags": _NO_WINDOW} if sys.platform.startswith("win") else {"start_new_session": True}
+            subprocess.Popen([found["cli"], "serve"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, **kw)
+        else:
+            return False
+    except OSError:
+        return False
+    end = time.time() + wait
+    while time.time() < end:
+        if cancel is not None and cancel.is_set():
+            return False
+        if server_up(url, timeout=1):
+            return True
+        time.sleep(0.5)
+    return False
+
+
+def wake(url):
+    """Called when a request finds no server: if Ollama is installed on this
+    computer but not running, start it. True when it is now answering."""
+    if not is_this_computer(url):
+        return False
+    found = ollama_paths()
+    if not (found["cli"] or found["app"]):
+        return False
+    return start_ollama(url, wait=40)
+
+
+def _fetch(name, dest, progress, cancel):
+    """Download one of Ollama's installers to dest, from the first source that has it."""
+    last = ""
+    for base in OLLAMA_SOURCES:
+        try:
+            req = urllib.request.Request(base + name, headers={"User-Agent": "local-model-setup"})
+            with urllib.request.urlopen(req, timeout=60) as r, open(dest, "wb") as fh:
+                total = int(r.headers.get("Content-Length") or 0)
+                got = 0
+                while True:
+                    if cancel is not None and cancel.is_set():
+                        raise AIError("Stopped. Nothing was installed.")
+                    chunk = r.read(1 << 20)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    got += len(chunk)
+                    progress(f"Downloading Ollama: {got / 2 ** 30:.2f} GB" + (f" of {total / 2 ** 30:.2f} GB" if total else ""),
+                             got / total if total else None)
+            if total and got != total:
+                raise OSError("the download stopped early")
+            if got < 5_000_000:
+                raise OSError("what came back was not the installer")
+            return
+        except AIError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last = f"{urllib.parse.urlparse(base).hostname}: {e}"
+    raise AIError(f"Ollama could not be downloaded ({last}). If this computer blocks downloads of programs, it has to be "
+                  "installed by whoever looks after it; it comes from ollama.com.")
+
+
+def _run(cmd, timeout=600):
+    kw = {"creationflags": _NO_WINDOW} if sys.platform.startswith("win") else {}
+    return subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                          timeout=timeout, **kw)
+
+
+def install_ollama(progress, cancel=None):
+    """Download Ollama's own installer, check it and install it for this
+    user. Raises AIError with the reason when it cannot."""
+    plat = _platform()
+    name = OLLAMA_FILE.get(plat)
+    if not name:
+        raise AIError("Ollama has to be installed by hand on this system: see ollama.com/download. Then press this again.")
+    tmp = tempfile.mkdtemp(prefix="ollama-setup-")
+    try:
+        path = os.path.join(tmp, name)
+        _fetch(name, path, progress, cancel)
+        if plat == "darwin":
+            _install_mac(path, tmp, progress)
+        else:
+            _install_windows(path, progress)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    if not (ollama_paths()["cli"] or ollama_paths()["app"]):
+        raise AIError("The Ollama installer finished but Ollama is not where it should be. Install it from "
+                      "ollama.com/download, then press this again.")
+
+
+def _install_mac(dmg, tmp, progress):
+    progress("Checking and installing Ollama…", None)
+    mount = os.path.join(tmp, "mount")
+    os.makedirs(mount)
+    r = _run(["hdiutil", "attach", dmg, "-nobrowse", "-readonly", "-noautoopen", "-mountpoint", mount])
+    if r.returncode != 0:
+        raise AIError("The Ollama download could not be opened: " + r.stdout.decode("utf-8", "replace").strip()[-200:])
+    try:
+        src = os.path.join(mount, "Ollama.app")
+        if not os.path.isdir(src):
+            raise AIError("The Ollama download did not contain the app.")
+        # Apple's own check: signed by an identified developer and notarised
+        chk = _run(["spctl", "--assess", "--type", "execute", src], timeout=300)
+        if chk.returncode != 0:
+            raise AIError("The Ollama download did not pass Apple's check on who made it, so it was not installed: "
+                          + chk.stdout.decode("utf-8", "replace").strip()[-200:])
+        folder = "/Applications" if os.access("/Applications", os.W_OK) else os.path.join(os.path.expanduser("~"), "Applications")
+        os.makedirs(folder, exist_ok=True)
+        r = _run(["ditto", src, os.path.join(folder, "Ollama.app")])
+        if r.returncode != 0:
+            raise AIError(f"Ollama could not be copied into {folder}: " + r.stdout.decode("utf-8", "replace").strip()[-200:])
+    finally:
+        _run(["hdiutil", "detach", mount, "-force"], timeout=120)
+
+
+def _install_windows(exe, progress):
+    progress("Checking the Ollama installer…", None)
+    try:
+        quoted = exe.replace("'", "''")
+        r = _run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                  f"$s = Get-AuthenticodeSignature -LiteralPath '{quoted}'; $s.Status; $s.SignerCertificate.Subject"], timeout=300)
+        out = r.stdout.decode("utf-8", "replace").strip()
+        checked = r.returncode == 0 and bool(out)
+    except (OSError, subprocess.SubprocessError):
+        out, checked = "", False
+    if checked and not (out.splitlines()[0].strip() == "Valid" and "ollama" in out.lower()):
+        raise AIError("The Ollama installer's signature did not check out, so it was not run: " + out[:200])
+    progress("Installing Ollama (its own installer shows its progress)…", None)
+    try:
+        r = _run([exe, "/SILENT", "/NORESTART"], timeout=1800)
+    except subprocess.TimeoutExpired:
+        raise AIError("The Ollama installer did not finish in half an hour.")
+    except OSError as e:
+        raise AIError(f"The Ollama installer could not be run: {e}")
+    if r.returncode != 0:
+        raise AIError(f"The Ollama installer stopped with code {r.returncode}.")
+
+
+def pull_model(url, name, progress, cancel=None):
+    """Have Ollama download a model, reporting how far it has got."""
+    body = json.dumps({"model": name, "stream": True}).encode()
+    req = urllib.request.Request(url.rstrip("/") + "/api/pull", data=body, headers={"Content-Type": "application/json"})
+    sizes, done, ok = {}, {}, False
+    try:
+        with urllib.request.urlopen(req, timeout=300) as r:
+            for raw in r:
+                if cancel is not None and cancel.is_set():
+                    raise AIError("Stopped. What was downloaded is kept, and the download carries on from there next time.")
+                try:
+                    msg = json.loads(raw.decode("utf-8", "replace"))
+                except ValueError:
+                    continue
+                if msg.get("error"):
+                    raise AIError(f"Ollama could not download {name}: {msg['error']}")
+                if msg.get("digest") and msg.get("total"):
+                    sizes[msg["digest"]] = int(msg["total"])
+                    done[msg["digest"]] = int(msg.get("completed") or 0)
+                    total, got = sum(sizes.values()), sum(done.values())
+                    progress(f"Downloading the model {name}: {got / 2 ** 30:.2f} of {total / 2 ** 30:.2f} GB", got / total)
+                elif msg.get("status"):
+                    if msg["status"] == "success":
+                        ok = True
+                    progress(f"Model {name}: {msg['status']}", None)
+    except urllib.error.HTTPError as e:
+        raise AIError(f"Ollama could not download {name} ({e.code}): {e.read().decode('utf-8', 'replace')[:200]}")
+    except (urllib.error.URLError, OSError) as e:
+        raise AIError(f"The model download stopped: {e}. Press the button again to carry on from where it got to.")
+    if not ok:
+        raise AIError(f"The download of {name} ended without finishing. Press the button again to carry on.")
+
+
+def _has_model(names, want):
+    return any(n == want or n == want + ":latest" or n.split(":latest")[0] == want for n in names or [])
+
+
+def setup_state(cfg):
+    """What is already here and what the set-up would have to do."""
+    url = (cfg.get("ai_local_url") or DEFAULTS["ai_local_url"]).rstrip("/")
+    st = {"url": url, "local": is_this_computer(url), "running": False, "installed": False, "models": [],
+          "model": "", "need_install": False, "need_pull": False, "why_not": ""}
+    if not st["local"]:
+        st["why_not"] = ("The address in the box is not this computer, so there is nothing to set up here. Put "
+                         f"{DEFAULTS['ai_local_url']} back to use a model on this computer.")
+        return st
+    st["running"] = server_up(url)
+    found = ollama_paths()
+    st["installed"] = st["running"] or bool(found["cli"] or found["app"])
+    st["models"] = (local_models(url) or []) if st["running"] else []
+    named = (cfg.get("ai_local_model") or "").strip()
+    want = local_suggestion()
+    if named and _has_model(st["models"], named):
+        st["model"] = named
+    elif _has_model(st["models"], want):
+        st["model"] = want
+    elif st["models"] and pick_local_model(st["models"]) and not named:
+        st["model"] = pick_local_model(st["models"])       # something suitable is already there: use it
+    else:
+        st["model"] = named or want
+        st["need_pull"] = True
+    st["need_install"] = not st["installed"]
+    plat = _platform()
+    if st["need_install"]:
+        if plat not in OLLAMA_FILE:
+            st["why_not"] = "Ollama has to be installed by hand on this system (ollama.com/download). Then press this again."
+        elif plat == "darwin":
+            try:
+                major = int((platform.mac_ver()[0] or "0").split(".")[0])
+            except ValueError:
+                major = 0
+            if 0 < major < 14:
+                st["why_not"] = "Ollama needs macOS 14 (Sonoma) or newer, and this Mac is older."
+    need = (OLLAMA_DISK_GB.get(plat, 0) if st["need_install"] else 0) + (MODEL_GB.get(st["model"], 5.0) + 0.5 if st["need_pull"] else 0)
+    st["need_gb"] = need
+    try:
+        free = shutil.disk_usage(os.path.expanduser("~")).free / 2 ** 30
+    except OSError:
+        free = 0
+    if not st["why_not"] and need and free and free < need:
+        st["why_not"] = f"This needs about {need:.0f} GB of free disk space and there is {free:.0f} GB."
+    return st
+
+
+def setup_plan(st):
+    """The steps, in words, for the person to agree to. "" when there is nothing to do."""
+    plat = _platform()
+    steps = []
+    if st["need_install"]:
+        steps.append(f"Download Ollama (free, about {OLLAMA_DOWNLOAD_GB.get(plat, 1):g} GB) from its makers' release page "
+                     "on github.com, check it is genuinely theirs, and install it for your user account. No administrator "
+                     "password is needed. It will start when you log in and sit in the "
+                     + ("menu bar." if plat == "darwin" else "icons by the clock."))
+    elif not st["running"]:
+        steps.append("Start Ollama, which is installed but not running.")
+    if st["need_pull"]:
+        steps.append(("Download" if st["running"] or st["need_install"] else "If Ollama does not already have it, download")
+                     + f" the model {st['model']} (about {MODEL_GB.get(st['model'], 5):g} GB), the size that suits "
+                     f"this computer's {ram_gb():.0f} GB of memory. On a slow connection this takes a while.")
+    return "\n\n".join(f"{i}. {s}" for i, s in enumerate(steps, 1))
+
+
+def setup_local(cfg, progress, cancel=None):
+    """Do whatever setup_state says is missing. Returns the model's name."""
+    st = setup_state(cfg)
+    if st["why_not"]:
+        raise AIError(st["why_not"])
+    url = st["url"]
+    if st["need_install"]:
+        install_ollama(progress, cancel)
+    if not server_up(url):
+        progress("Starting Ollama…", None)
+        if not start_ollama(url, wait=90, cancel=cancel):
+            raise AIError("Ollama is installed but did not start. Open Ollama yourself (it is in "
+                          + ("Applications" if sys.platform == "darwin" else "the Start menu") + "), then press this again.")
+    names = local_models(url) or []
+    model = st["model"]
+    if st["need_pull"] and not _has_model(names, model):
+        pull_model(url, model, progress, cancel)
+    elif not st["need_pull"] and not _has_model(names, model):
+        model = pick_local_model(names) or model
+    return model
 
 
 # ============================================================== the windows
@@ -533,7 +892,7 @@ def open_settings(parent, app_name, path, palette, on_change=None):
     from tkinter import messagebox, ttk
 
     cfg = load(path)
-    win = _toplevel(parent, f"{app_name} - optional AI", "700x610", palette)
+    win = _toplevel(parent, f"{app_name} - optional AI", "700x690", palette)
     a = ttk.Frame(win, padding=16)
     a.pack(fill="both", expand=True)
     v = {k: tk.StringVar(value=str(cfg.get(k, ""))) for k in ("ai_provider", "ai_key", "ai_model", "ai_local_url", "ai_local_model")}
@@ -582,13 +941,18 @@ def open_settings(parent, app_name, path, palette, on_change=None):
     box_local = ttk.Combobox(row, textvariable=v["ai_local_model"], width=22)
     box_local.pack(side="left", padx=6)
     gb = ram_gb()
-    ttk.Label(sub, text="Needs Ollama installed and a model pulled. Left empty, the one that suits this computer is used. "
-                        f"For {gb:.0f} GB of memory: ollama pull {local_suggestion(gb)}. Ollama uses the graphics "
+    ttk.Label(sub, text="Needs Ollama (a free program that runs the model) and a model. The button below installs "
+                        f"and starts both; for this computer's {gb:.0f} GB of memory the model is {local_suggestion(gb)}. "
+                        "Model name left empty, the one that suits this computer is used. Ollama uses the graphics "
                         "processor where there is one and the processor where there is not. Slower and weaker than "
                         f"Claude, and it reads at most {local_context_cap(gb):,} tokens at once here, but private.",
-              style="Dim.TLabel", wraplength=620, justify="left").pack(anchor="w", pady=(2, 0))
+              style="Dim.TLabel", wraplength=620, justify="left").pack(anchor="w", pady=(2, 6))
+    btn_setup = ttk.Button(sub, text="Set up the local model for me…")
+    btn_setup.pack(anchor="w")
     lbl_test = ttk.Label(a, style="Dim.TLabel", wraplength=650, justify="left")
+    bar_setup = ttk.Progressbar(a, mode="determinate", maximum=1000)
     inbox: "queue.Queue" = queue.Queue()
+    setting_up = {"on": False, "cancel": threading.Event()}
 
     def gather():
         new = dict(cfg)
@@ -602,11 +966,88 @@ def open_settings(parent, app_name, path, palette, on_change=None):
             return
         try:
             while True:
-                text, style = inbox.get_nowait()
+                item = inbox.get_nowait()
+                if callable(item):
+                    item()
+                    continue
+                text, style = item
                 lbl_test.configure(text=text, style=style)
         except queue.Empty:
             pass
         win.after(100, pump)
+
+    # -- set the local model up: find, install, start, download ---------
+    def setup_progress(text, frac):
+        def show():
+            lbl_test.configure(text=text, style="Dim.TLabel")
+            if frac is None:
+                if str(bar_setup.cget("mode")) != "indeterminate":
+                    bar_setup.configure(mode="indeterminate")
+                    bar_setup.start(60)
+            else:
+                if str(bar_setup.cget("mode")) != "determinate":
+                    bar_setup.stop()
+                    bar_setup.configure(mode="determinate")
+                bar_setup.configure(value=int(frac * 1000))
+        inbox.put(show)
+
+    def setup_end(text, style, model=""):
+        def show():
+            setting_up["on"] = False
+            bar_setup.stop()
+            bar_setup.pack_forget()
+            btn_setup.configure(text="Set up the local model for me…")
+            lbl_test.configure(text=text, style=style)
+            if model:
+                v["ai_provider"].set("local")
+                v["ai_local_model"].set(model)
+                v_on.set(True)
+                names = local_models(v["ai_local_url"].get().strip() or DEFAULTS["ai_local_url"], timeout=2) or [model]
+                box_local.configure(values=names)
+        inbox.put(show)
+
+    def setup_run(cfg_now):
+        try:
+            model = setup_local(cfg_now, setup_progress, setting_up["cancel"])
+            setup_end(f"Ready: Ollama is running and has {model}. The AI is ticked on and set to this computer - "
+                      "press Save to keep that.", "Good.TLabel", model)
+        except AIError as e:
+            setup_end(str(e), "Bad.TLabel")
+        except Exception as e:  # noqa: BLE001
+            setup_end(f"The set-up stopped: {e}", "Bad.TLabel")
+
+    def setup_ask(st, cfg_now):
+        if not win.winfo_exists():
+            return
+        if st["why_not"]:
+            setting_up["on"] = False
+            btn_setup.configure(text="Set up the local model for me…")
+            return lbl_test.configure(text=st["why_not"], style="Bad.TLabel")
+        plan = setup_plan(st)
+        if not plan:
+            return setup_end(f"Nothing to do: Ollama is running and has {st['model']}. The AI is ticked on and set to "
+                             "this computer - press Save to keep that.", "Good.TLabel", st["model"])
+        if not messagebox.askokcancel(app_name, "This will:\n\n" + plan + f"\n\nIt needs about {st['need_gb']:.0f} GB of disk "
+                                      "space in all. Nothing of yours is sent anywhere. On a computer your employer "
+                                      "manages, check you are allowed to install programs first.\n\nGo ahead?", parent=win):
+            setting_up["on"] = False
+            btn_setup.configure(text="Set up the local model for me…")
+            return lbl_test.configure(text="Nothing was installed.", style="Dim.TLabel")
+        bar_setup.configure(mode="determinate", value=0)
+        bar_setup.pack(anchor="w", fill="x", pady=(4, 0), after=lbl_test)
+        threading.Thread(target=setup_run, args=(cfg_now,), daemon=True).start()
+
+    def setup_click():
+        if setting_up["on"]:
+            setting_up["cancel"].set()
+            return lbl_test.configure(text="Stopping…", style="Dim.TLabel")
+        setting_up["on"] = True
+        setting_up["cancel"] = threading.Event()
+        btn_setup.configure(text="Stop the set-up")
+        lbl_test.configure(text="Looking for Ollama on this computer…", style="Dim.TLabel")
+        cfg_now = gather()
+        threading.Thread(target=lambda: inbox.put(lambda s=setup_state(cfg_now): setup_ask(s, cfg_now)), daemon=True).start()
+    btn_setup.configure(command=setup_click)
 
     pulled = {}                         # filled by a worker; read here, on Tk's own thread
 
