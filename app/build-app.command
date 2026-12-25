@@ -164,6 +164,13 @@ rm -rf "$HERE/dist/Verbatim"
 echo "[7/8] Clearing quarantine and signing locally..."
 # Without these two an app built on Apple silicon is killed the moment it opens.
 xattr -cr "$HERE/dist/Verbatim.app" || true
+# The Record button needs macOS to ask for the microphone; without this line in
+# the app's Info.plist the system refuses silently and only silence is recorded.
+PLIST="$HERE/dist/Verbatim.app/Contents/Info.plist"
+MIC_WHY="Verbatim records from the microphone when you press Record. The sound stays on this computer."
+/usr/libexec/PlistBuddy -c "Add :NSMicrophoneUsageDescription string $MIC_WHY" "$PLIST" 2>/dev/null \
+  || /usr/libexec/PlistBuddy -c "Set :NSMicrophoneUsageDescription $MIC_WHY" "$PLIST" \
+  || echo "      (could not add the microphone line to Info.plist - Record may hear nothing)"
 codesign --force --deep --sign - "$HERE/dist/Verbatim.app" || die "Ad-hoc signing failed."
 
 echo "[8/8] Running the self-test on the built app..."

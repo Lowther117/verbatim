@@ -6,7 +6,7 @@ import os
 import sys
 
 APP = "Verbatim"
-VERSION = "1.2.1"
+VERSION = "1.3.0"
 SETTINGS_NAME = "verbatim-settings.json"
 MODELS_NAME = "verbatim-models"
 AI_NAME = "verbatim-ai.json"

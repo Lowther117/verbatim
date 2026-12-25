@@ -551,6 +551,86 @@ def run(argv: List[str]) -> int:
         return f"Tk {tkv}, {dnd}"
     rep.check("the window builds, in all four themes", window_ok)
 
+    def record_ok():
+        """The Record button with a stand-in microphone: half a second of a
+        tone goes through the real window and lands in the list as a WAV."""
+        import math
+        import struct
+        import tkinter as tk
+        import wave
+        from . import recorder, ui
+
+        class FakeMic:
+            def __init__(self):
+                self.sink = None
+                self.closed = False
+
+            def start(self, sink):
+                self.sink = sink
+
+            def stop(self):
+                pass
+
+            def close(self):
+                self.closed = True
+
+        mic = FakeMic()
+        if recorder.clock(3725) != "1:02:05" or recorder.clock(65) != "01:05":
+            raise AssertionError("the recording clock is wrong")
+        first = recorder.unused_path(tmp, "Recording.wav")
+        open(first, "wb").close()
+        if os.path.basename(recorder.unused_path(tmp, "Recording.wav")) != "Recording (2).wav":
+            raise AssertionError("a second recording would overwrite the first")
+        os.remove(first)
+        saved = paths.settings_path
+        paths.settings_path = lambda: os.path.join(tmp, "verbatim-rec.json")
+        try:
+            root = tk.Tk()
+            try:
+                app = ui.App(root)
+                app.settings["save_dir"] = os.path.join(tmp, "recordings")
+                root.update()
+                win = app.record(open_device=lambda rate: mic)
+                root.update()
+                if win is None or mic.sink is None:
+                    raise AssertionError("recording did not start")
+                if app.record(open_device=lambda rate: mic) is not win:
+                    raise AssertionError("a second recording started over the first")
+                block = struct.pack("<1600h", *[int(12000 * math.sin(i * 0.3)) for i in range(1600)])
+                for _ in range(5):
+                    mic.sink.send(block)
+                mic.sink.send(block[:1001])           # a ragged block must not break the file
+                root.update()
+                rec = win._rec
+                if abs(rec.seconds - 0.53125) > 0.001 or not rec.heard or rec.level < 0.3:
+                    raise AssertionError(f"recorder read {rec.seconds}s level {rec.level}")
+                before = len(app.items)
+                win._finish(True)
+                root.update()
+                if not mic.closed or len(app.items) != before + 1:
+                    raise AssertionError("the recording was not added to the list")
+                with wave.open(rec.path, "rb") as w:
+                    got = (w.getnchannels(), w.getsampwidth(), w.getframerate(), w.getnframes())
+                if got != (1, 2, 16000, 8500):
+                    raise AssertionError(f"the WAV is {got}")
+                # discarding leaves no file behind
+                mic2 = FakeMic()
+                win2 = app.record(open_device=lambda rate: mic2)
+                mic2.sink.send(block)
+                path2 = win2._rec.path
+                win2._finish(False)
+                root.update()
+                if os.path.exists(path2) or len(app.items) != before + 1:
+                    raise AssertionError("a discarded recording was kept")
+                app._closing = True
+            finally:
+                root.destroy()
+        finally:
+            paths.settings_path = saved
+        have, why = recorder.available()
+        return "0.53 s recorded and listed; " + ("microphone library present" if have else "no miniaudio here, the button will say so")
+    rep.check("record from the microphone (stand-in microphone)", record_ok)
+
     shutil.rmtree(tmp, ignore_errors=True)
     rep.say()
     rep.say(f"{rep.passed} passed, {rep.failed} failed, {rep.skipped} skipped")

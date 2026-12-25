@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
-from . import aiassist, audio, export, models, paths, proc, readalong, scrolling, theme
+from . import aiassist, audio, export, models, paths, proc, readalong, recorder, scrolling, theme
 
 try:  # optional: native drag and drop. The window works without it.
     from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore
@@ -273,6 +273,7 @@ class App:
         f = tk.Menu(m, tearoff=0)
         f.add_command(label="Add files…", accelerator=f"{KEY}+O", command=self.add_files)
         f.add_command(label="Add folder…", command=self.add_folder)
+        f.add_command(label="Record from the microphone…", command=self.record)
         f.add_command(label="Open saved transcript (.json)…", command=self.open_transcript)
         f.add_separator()
         f.add_command(label="Default save folder…", command=self.choose_save_dir)
@@ -332,6 +333,7 @@ class App:
         bar.pack(fill="x")
         ttk.Button(bar, text="Add files…", command=self.add_files).pack(side="left")
         ttk.Button(bar, text="Add folder…", command=self.add_folder).pack(side="left", padx=(6, 0))
+        ttk.Button(bar, text="Record…", command=self.record).pack(side="left", padx=(6, 0))
         self.btn_remove = ttk.Button(bar, text="Remove", command=self.remove_selected)
         self.btn_remove.pack(side="left", padx=(6, 0))
         self.btn_clear = ttk.Button(bar, text="Clear finished", command=self.clear_finished)
@@ -871,6 +873,101 @@ class App:
             self.settings["last_dir"] = d
             paths.save_settings(self.settings)
             self.add_paths([d])
+
+    def record(self, open_device=None):
+        """Record from the microphone into the save folder, then add the file
+        to the list like any other. One recording at a time."""
+        win = getattr(self, "_rec_win", None)
+        if win is not None:
+            try:
+                win.lift()
+                return win
+            except tk.TclError:
+                self._rec_win = None
+        ok, why = (True, "") if open_device else recorder.available()
+        if not ok:
+            messagebox.showinfo("Record", why, parent=self.root)
+            return None
+        path = recorder.unused_path(self.save_dir(), recorder.default_name())
+        rec = recorder.Recorder(path, open_device=open_device)
+        try:
+            rec.start()
+        except (RuntimeError, OSError) as e:
+            messagebox.showerror("Record", f"{e}\n\nCheck that a microphone is connected and allowed.", parent=self.root)
+            return None
+
+        win = tk.Toplevel(self.root)
+        self._rec_win = win
+        win.title("Recording")
+        win.configure(bg=self.c["bg"])
+        win.transient(self.root)
+        win.resizable(False, False)
+        frame = ttk.Frame(win, padding=16)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Recording from the microphone", style="Title.TLabel").pack(anchor="w")
+        timer = ttk.Label(frame, text="00:00", font=(self.mono, 22))
+        timer.pack(anchor="w", pady=(8, 4))
+        meter = ttk.Progressbar(frame, orient="horizontal", mode="determinate", maximum=100, length=380)
+        meter.pack(fill="x")
+        note = ttk.Label(frame, text="Saved as it goes to " + path + ". Nothing leaves this computer.",
+                         style="Dim.TLabel", wraplength=380, justify="left")
+        note.pack(anchor="w", pady=(8, 10))
+        row = ttk.Frame(frame)
+        row.pack(fill="x")
+        state = {"done": False, "shown": 0.0}
+
+        def finish(keep: bool):
+            if state["done"]:
+                return
+            state["done"] = True
+            self._rec_win = None
+            saved = ""
+            if keep:
+                saved = rec.stop()
+            else:
+                rec.discard()
+            try:
+                win.destroy()
+            except tk.TclError:
+                pass
+            if rec.error:
+                messagebox.showwarning("Record", rec.error, parent=self.root)
+            if saved:
+                self.add_paths([saved])
+                self.set_status(f"Recorded {recorder.clock(rec.seconds)} - press Start to transcribe it.")
+            elif keep:
+                self.set_status("Nothing was recorded.")
+
+        def discard():
+            if rec.seconds < 5 or messagebox.askyesno(
+                    "Record", f"Throw away {recorder.clock(rec.seconds)} of recording?", parent=win):
+                finish(False)
+
+        def tick():
+            if state["done"]:
+                return
+            timer.configure(text=recorder.clock(rec.seconds))
+            # the meter falls back gently so it reads as a level, not a flicker
+            state["shown"] = max(min(1.0, rec.level * 3.0), state["shown"] * 0.7)
+            meter.configure(value=round(state["shown"] * 100))
+            if rec.error:
+                finish(True)
+                return
+            if not rec.heard and rec.seconds > 3:
+                note.configure(text=recorder.mic_help(), style="Warn.TLabel")
+            elif rec.heard and note.cget("text").startswith("Nothing heard"):
+                note.configure(text="Saved as it goes to " + path + ". Nothing leaves this computer.",
+                               style="Dim.TLabel")
+            win.after(100, tick)
+
+        ttk.Button(row, text="Stop and add to the list", style="Accent.TButton",
+                   command=lambda: finish(True)).pack(side="left")
+        ttk.Button(row, text="Discard", command=discard).pack(side="left", padx=(6, 0))
+        win.protocol("WM_DELETE_WINDOW", lambda: finish(True))    # closing the window keeps what was said
+        win._finish = finish                                      # for the self-test
+        win._rec = rec
+        tick()
+        return win
 
     def add_paths(self, given: List[str]):
         """Files are added as they are; folders are searched for audio and video,
@@ -1788,6 +1885,12 @@ class App:
                 "next time.", parent=self.root):
             return
         self._closing = True
+        rec_win = getattr(self, "_rec_win", None)
+        if rec_win is not None:             # keep what was said: finish the file before going
+            try:
+                rec_win._finish(True)
+            except Exception:               # noqa: BLE001
+                pass
         if self.running:
             self.stop(ask=False)
         self.cancel_download.set()

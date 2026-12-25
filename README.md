@@ -9,6 +9,7 @@ Windows and macOS.
 ## What it does
 
 - **Any format in.** MP3, M4A, WAV, FLAC, OGG, Opus, WMA, AAC, AMR, AIFF, and the sound track of MP4, MKV, MOV, WebM, AVI and the rest. A static FFmpeg is built in, so nothing needs installing.
+- **Record in the app.** Press Record to take a meeting or a note straight from the microphone. It is written to the save folder as it goes (16-bit mono WAV, about 115 MB an hour) and added to the queue when you stop. The first time, macOS asks to allow the microphone.
 - **A queue.** Add files, add a whole folder, or drop them on the window. Add more while it is running. One failed file does not stop the rest.
 - **Who said what.** Each voice becomes Speaker 1, Speaker 2 and so on. Tell it how many people there are if you know, rename them afterwards, give two speakers the same name to merge them, and right-click any paragraph to say who really spoke it.
 - **Noise handling and invented-text protection.** See [Keeping invented text out](#keeping-invented-text-out).
@@ -154,6 +155,7 @@ Each file is transcribed in a separate engine process, so Stop is instant, the w
 | `verbatimlib/models.py` | Model catalogue and downloads |
 | `verbatimlib/export.py` | The seven output formats |
 | `verbatimlib/ui.py` | The window |
+| `verbatimlib/recorder.py` | The Record button: microphone to a WAV file in the save folder |
 | `verbatimlib/readalong.py` | Read along: plays the recording a sentence at a time with each word's time |
 | `verbatimlib/aiassist.py` | The optional AI: settings, the request and the Ask window (same file as Mailex and findex) |
 | `verbatimlib/readaloud.py` | Playback, highlight and RSVP (same file as Lectern) |
