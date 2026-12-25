@@ -14,7 +14,7 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 from typing import Dict, List, Optional
 
-from . import aiassist, audio, export, models, paths, proc, readalong, theme
+from . import aiassist, audio, export, models, paths, proc, readalong, scrolling, theme
 
 try:  # optional: native drag and drop. The window works without it.
     from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore
@@ -177,6 +177,7 @@ class App:
         self.theme_name = theme.from_settings(self.settings)   # phosphor glass by default
         self.dark = theme.is_dark(self.theme_name)
         self.c = theme.apply(root, self.theme_name)
+        scrolling.install(root)     # two fingers / wheel scroll whatever is under the pointer
         self.ui = theme.ui_family(root)
         self.mono = theme.mono_family(root)
         root.title(f"{paths.APP} - speech to text")

@@ -162,6 +162,7 @@ Each file is transcribed in a separate engine process, so Stop is instant, the w
 | `verbatimlib/speedtest.py` | The speed test |
 | `verbatimlib/selftest.py` | The self-test |
 | `verbatimlib/theme.py` | Shared house theme - Phosphor purple (default), Dark, Light (same file as the other apps) |
+| `verbatimlib/scrolling.py` | Two-finger trackpad and mouse-wheel scrolling for whatever is under the pointer (shared with my other apps) |
 | `ensure_python.ps1` | Finds or installs Python on Windows |
 
 Settings (`verbatim-settings.json`, and `verbatim-ai.json` if you switch the optional AI on), downloaded models and any crash log live beside the app, never inside it. If that folder cannot be written to (the app is in `/Applications` or `Program Files`), they go to the per-user application data folder instead; Help > About shows which.
